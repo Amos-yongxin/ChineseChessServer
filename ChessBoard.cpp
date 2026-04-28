@@ -1204,7 +1204,8 @@ bool ChessBoard:: canSelect(int id)
 
 void ChessBoard::mouseReleaseEvent(QMouseEvent *ev)
 {
-    if (ev->button() != Qt::LeftButton || m_bIsOver== true) { // 排除鼠标右键点击 游戏已结束则直接返回
+    // 过滤条件：仅响应左键且游戏未结束
+    if (ev->button() != Qt::LeftButton || m_bIsOver== true) {
         return;
     }
 
@@ -1215,9 +1216,9 @@ void ChessBoard::mouseReleaseEvent(QMouseEvent *ev)
 #endif
     const QPointF windowTopLeft = mapToGlobal(QPoint(0, 0));
     const QPointF mousePos = globalPos - windowTopLeft;  // 统一转换为 ChessBoard 坐标系
-
-    QPointF pt = getRealPoint(mousePos);  // 转换为虚拟坐标
-    click(pt);
+    // 获取鼠标位置并转换为棋盘坐标
+    QPointF pt = getRealPoint(mousePos);
+    click(pt);// 执行业务逻辑
 }
 
 void ChessBoard::click(QPointF pt)
