@@ -190,8 +190,14 @@ Makefile*
 # Qt unit tests
 target_wrapper.*
 
+# Generated document exports
+docs/*.pdf
+docs/*.docx
+docs/*.html
+
 # QtCreator
 *.autosave
+.qtcreator/
 
 # QtCreator Qml
 *.qmlproject.user

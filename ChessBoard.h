@@ -62,6 +62,23 @@ public:
         Draw = 3,
     };
 
+    enum class GameOverReason : quint8 {
+        None            = 0x00,  // 未终局
+        Checkmate       = 0x01,  // 将死
+        Stalemate       = 0x02,  // 困毙
+        PerpetualCheck  = 0x03,  // 长将判负
+        PerpetualChase  = 0x04,  // 长捉判负
+        Repetition      = 0x05,  // 重复局面触发裁定
+        Timeout         = 0x06,  // 超时判负
+        ViolationLimit  = 0x07,  // 犯规累计判负
+        GameDurationLimit = 0x08,  // 达到整局最长时间触发裁定
+        MaxMoves        = 0x09,  // 达到最大步数触发裁定
+        InsufficientMaterial = 0x0A,  // 双方无进攻子力触发裁定
+        NoCaptureLimit  = 0x0B,  // 连续无吃子触发裁定
+        LowMaterialNoProgress = 0x0C,  // 低子力残局无进展触发裁定
+        Disconnect      = 0x0D,  // 对局中断线判负
+    };
+
     explicit ChessBoard(QWidget *parent = 0);
     ~ChessBoard();
 
@@ -81,15 +98,23 @@ public:
     bool isGeneral();                                        // 校验将移动后位置是否将死
     void showNetworkGui(const bool& show = false);
     void updateViolationDisplay();
+    void updateAlivePieceDisplay();
+    int countAlivePieces(bool redSide) const;
     GameResult lastGameResult() const;
+    GameOverReason lastGameReason() const;
     QString lastGameMessage() const;
     void clearLastGameResult();
     void presentLastGameResult();
+    void setMaxHalfMoves(int maxHalfMoves);
+    void setNoCaptureHalfMoves(int noCaptureHalfMoves);
+    void setLowMaterialNoProgressHalfMoves(int lowMaterialNoProgressHalfMoves);
+    void setInsufficientMaterialDrawEnabled(bool enabled);
 
 private:
     struct MoveTrace {
         bool moverRed = false;
         bool givesCheck = false;
+        bool captures = false;
         QSet<int> chaseTargets;
     };
 
@@ -100,15 +125,29 @@ protected:
     void winMessageBox(QString title, QString msg);
     void startGameTimer();
     void pauseGameTimer();
+    void resetElapsedTimer();
+    void startElapsedTimer();
+    void pauseElapsedTimer();
+    void setTimerControlsVisible(bool visible);
+    void setGameLimitText(const QString& text);
     void autoStartTimerIfNeeded();
     GameResult detectGameResult(bool includeBoardState, QString& message);
-    bool detectRepeatedOutcome(GameResult& result, QString& message);
+    bool detectRepeatedOutcome(GameResult& result, GameOverReason& reason, QString& message);
+    bool applyDrawPieceCountTiebreak(GameResult& result, GameOverReason reason, QString& message) const;
     QString boardSignature() const;
     void resetRuleTracking();
-    void recordBoardState(int moveid);
+    void recordBoardState(int moveid, int killid);
+    bool pieceCanReachTarget(int moveid, int targetId, int row, int col) const;
+    bool isPieceProtected(int targetId) const;
+    bool isChaseTarget(int moveid, int targetId) const;
     QSet<int> chaseTargetsForPiece(int moveid) const;
     bool sideAllChecks(const QVector<MoveTrace>& traces, bool redSide) const;
     bool sideAllChases(const QVector<MoveTrace>& traces, bool redSide) const;
+    void updateNoProgressCounters(bool captured);
+    bool isLowMaterialPosition() const;
+    int sideWeakAttackingMaterialCount(bool redSide) const;
+    bool sideHasAttackingMaterial(bool redSide) const;
+    bool hasInsufficientMaterial() const;
 
 public:
     //视图相关
@@ -171,8 +210,17 @@ public:
     QString textStepRecord;                // 文本棋谱字符串
     QStringList m_positionHistory;         // 局面历史（含轮到哪方）
     QVector<MoveTrace> m_moveTraces;       // 每一步的规则标签
+    QVector<int> m_noCaptureCountHistory;  // 连续无吃子计数历史
+    QVector<int> m_lowMaterialNoProgressCountHistory; // 低子力无进展计数历史
     GameResult m_lastGameResult;           // 最近一次终局结果
+    GameOverReason m_lastGameReason;       // 最近一次终局原因
     QString m_lastGameMessage;             // 最近一次终局消息
+    int m_maxHalfMoves = 0;                // 最大步数，0 表示禁用
+    int m_noCaptureHalfMoves = 0;          // 连续无吃子半步上限，0 表示禁用
+    int m_lowMaterialNoProgressHalfMoves = 0; // 低子力无进展半步上限，0 表示禁用
+    int m_noCaptureHalfMoveCount = 0;      // 当前连续无吃子半步数
+    int m_lowMaterialNoProgressHalfMoveCount = 0; // 当前低子力连续无进展半步数
+    bool m_insufficientMaterialDrawEnabled = false; // 是否启用无进攻子力判和
 
 signals:
     void toMenu();

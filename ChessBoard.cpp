@@ -30,6 +30,7 @@ ChessBoard::ChessBoard(QWidget *parent) :
     }
 
     updateViolationDisplay();
+    updateAlivePieceDisplay();
 }
 
 ChessBoard::~ChessBoard()
@@ -509,6 +510,58 @@ void ChessBoard::pauseGameTimer()
     ui->pushButton_start->setText("继续");
 }
 
+void ChessBoard::resetElapsedTimer()
+{
+    pauseGameTimer();
+    if (m_timeRecord) {
+        m_timeRecord->setHMS(0, 0, 0);
+    }
+    if (ui && ui->lcdNumber && m_timeRecord) {
+        ui->lcdNumber->display(m_timeRecord->toString("hh:mm:ss"));
+    }
+    if (ui && ui->pushButton_start) {
+        ui->pushButton_start->setText("开始");
+        ui->pushButton_start->setEnabled(true);
+    }
+    m_bTimerAutoStarted = false;
+}
+
+void ChessBoard::startElapsedTimer()
+{
+    startGameTimer();
+    m_bTimerAutoStarted = true;
+}
+
+void ChessBoard::pauseElapsedTimer()
+{
+    pauseGameTimer();
+}
+
+void ChessBoard::setTimerControlsVisible(bool visible)
+{
+    if (!ui)
+        return;
+
+    if (ui->pushButton_start) {
+        ui->pushButton_start->setVisible(visible);
+    }
+    if (ui->pushButton_reset) {
+        ui->pushButton_reset->setVisible(visible);
+    }
+    if (ui->pushButton_back) {
+        ui->pushButton_back->setVisible(visible);
+    }
+}
+
+void ChessBoard::setGameLimitText(const QString& text)
+{
+    if (!ui || !ui->labelGameLimit)
+        return;
+
+    ui->labelGameLimit->setText(text);
+    ui->labelGameLimit->setVisible(!text.isEmpty());
+}
+
 void ChessBoard::autoStartTimerIfNeeded()
 {
     if (m_bIsOver || m_bTimerAutoStarted)
@@ -623,6 +676,10 @@ void ChessBoard::showNetworkGui(const bool &show)
     if (ui->violationGroup) {
         ui->violationGroup->setVisible(show);
     }
+    setTimerControlsVisible(!show);
+    if (ui->labelGameLimit) {
+        ui->labelGameLimit->setVisible(show && !ui->labelGameLimit->text().isEmpty());
+    }
 }
 
 void ChessBoard::updateViolationDisplay()
@@ -638,9 +695,38 @@ void ChessBoard::updateViolationDisplay()
     }
 }
 
+int ChessBoard::countAlivePieces(bool redSide) const
+{
+    int count = 0;
+    for (const ChessPieces& piece : m_ChessPieces) {
+        if (!piece.m_bDead && piece.m_bRed == redSide) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void ChessBoard::updateAlivePieceDisplay()
+{
+    if (!ui)
+        return;
+
+    if (ui->labelAliveRedValue) {
+        ui->labelAliveRedValue->setText(QString::number(countAlivePieces(true)));
+    }
+    if (ui->labelAliveBlackValue) {
+        ui->labelAliveBlackValue->setText(QString::number(countAlivePieces(false)));
+    }
+}
+
 ChessBoard::GameResult ChessBoard::lastGameResult() const
 {
     return m_lastGameResult;
+}
+
+ChessBoard::GameOverReason ChessBoard::lastGameReason() const
+{
+    return m_lastGameReason;
 }
 
 QString ChessBoard::lastGameMessage() const
@@ -651,6 +737,7 @@ QString ChessBoard::lastGameMessage() const
 void ChessBoard::clearLastGameResult()
 {
     m_lastGameResult = GameResult::None;
+    m_lastGameReason = GameOverReason::None;
     m_lastGameMessage.clear();
 }
 
@@ -663,6 +750,26 @@ void ChessBoard::presentLastGameResult()
     reset();
     winMessageBox("提示", message);
     clearLastGameResult();
+}
+
+void ChessBoard::setMaxHalfMoves(int maxHalfMoves)
+{
+    m_maxHalfMoves = qMax(0, maxHalfMoves);
+}
+
+void ChessBoard::setNoCaptureHalfMoves(int noCaptureHalfMoves)
+{
+    m_noCaptureHalfMoves = qMax(0, noCaptureHalfMoves);
+}
+
+void ChessBoard::setLowMaterialNoProgressHalfMoves(int lowMaterialNoProgressHalfMoves)
+{
+    m_lowMaterialNoProgressHalfMoves = qMax(0, lowMaterialNoProgressHalfMoves);
+}
+
+void ChessBoard::setInsufficientMaterialDrawEnabled(bool enabled)
+{
+    m_insufficientMaterialDrawEnabled = enabled;
 }
 
 QString ChessBoard::boardSignature() const
@@ -687,7 +794,91 @@ void ChessBoard::resetRuleTracking()
 {
     m_positionHistory.clear();
     m_moveTraces.clear();
+    m_noCaptureCountHistory.clear();
+    m_lowMaterialNoProgressCountHistory.clear();
+    m_noCaptureHalfMoveCount = 0;
+    m_lowMaterialNoProgressHalfMoveCount = 0;
     m_positionHistory.append(boardSignature());
+    m_noCaptureCountHistory.append(m_noCaptureHalfMoveCount);
+    m_lowMaterialNoProgressCountHistory.append(m_lowMaterialNoProgressHalfMoveCount);
+}
+
+bool ChessBoard::pieceCanReachTarget(int moveid, int targetId, int row, int col) const
+{
+    if (moveid < 0 || moveid >= 32 || row < 0 || row > 9 || col < 0 || col > 8)
+        return false;
+    if (m_ChessPieces[moveid].m_bDead)
+        return false;
+
+    ChessBoard* board = const_cast<ChessBoard*>(this);
+    switch (m_ChessPieces[moveid].m_emType) {
+    case ChessPieces::JIANG:
+        return board->canMoveJIANG(moveid, targetId, row, col);
+    case ChessPieces::SHI:
+        return board->canMoveSHI(moveid, targetId, row, col);
+    case ChessPieces::XIANG:
+        return board->canMoveXIANG(moveid, targetId, row, col);
+    case ChessPieces::MA:
+        return board->canMoveMA(moveid, targetId, row, col);
+    case ChessPieces::CHE:
+        return board->canMoveCHE(moveid, targetId, row, col);
+    case ChessPieces::PAO:
+        return board->canMovePAO(moveid, targetId, row, col);
+    case ChessPieces::BING:
+        return board->canMoveBING(moveid, targetId, row, col);
+    default:
+        return false;
+    }
+}
+
+bool ChessBoard::isPieceProtected(int targetId) const
+{
+    if (targetId < 0 || targetId >= 32 || m_ChessPieces[targetId].m_bDead)
+        return false;
+
+    const bool targetRed = m_ChessPieces[targetId].m_bRed;
+    const int row = m_ChessPieces[targetId].m_nRow;
+    const int col = m_ChessPieces[targetId].m_nCol;
+    ChessBoard* board = const_cast<ChessBoard*>(this);
+
+    for (int defenderId = 0; defenderId < 32; ++defenderId) {
+        if (defenderId == targetId)
+            continue;
+        if (m_ChessPieces[defenderId].m_bDead || m_ChessPieces[defenderId].m_bRed != targetRed)
+            continue;
+        if (!pieceCanReachTarget(defenderId, targetId, row, col))
+            continue;
+        if (board->wouldCauseSelfCheck(defenderId, targetId, row, col))
+            continue;
+
+        return true;
+    }
+
+    return false;
+}
+
+bool ChessBoard::isChaseTarget(int moveid, int targetId) const
+{
+    if (moveid < 0 || moveid >= 32 || targetId < 0 || targetId >= 32)
+        return false;
+    if (m_ChessPieces[moveid].m_bDead || m_ChessPieces[targetId].m_bDead)
+        return false;
+    if (m_ChessPieces[moveid].m_bRed == m_ChessPieces[targetId].m_bRed)
+        return false;
+
+    const auto targetType = m_ChessPieces[targetId].m_emType;
+    if (targetType == ChessPieces::JIANG || targetType == ChessPieces::BING)
+        return false;
+
+    const int row = m_ChessPieces[targetId].m_nRow;
+    const int col = m_ChessPieces[targetId].m_nCol;
+    ChessBoard* board = const_cast<ChessBoard*>(this);
+    if (!pieceCanReachTarget(moveid, targetId, row, col))
+        return false;
+    if (board->wouldCauseSelfCheck(moveid, targetId, row, col))
+        return false;
+
+    return targetType == ChessPieces::CHE || !isPieceProtected(targetId);
 }
 
 QSet<int> ChessBoard::chaseTargetsForPiece(int moveid) const
@@ -700,9 +891,7 @@ QSet<int> ChessBoard::chaseTargetsForPiece(int moveid) const
     for (int targetId = 0; targetId < 32; ++targetId) {
         if (m_ChessPieces[targetId].m_bDead || m_ChessPieces[targetId].m_bRed != targetRed)
             continue;
-        if (m_ChessPieces[targetId].m_emType == ChessPieces::JIANG)
-            continue;
-        if (const_cast<ChessBoard*>(this)->canMove(moveid, targetId, m_ChessPieces[targetId].m_nRow, m_ChessPieces[targetId].m_nCol)) {
+        if (isChaseTarget(moveid, targetId)) {
             targets.insert(targetId);
         }
     }
@@ -710,12 +899,32 @@ QSet<int> ChessBoard::chaseTargetsForPiece(int moveid) const
     return targets;
 }
 
-void ChessBoard::recordBoardState(int moveid)
+void ChessBoard::updateNoProgressCounters(bool captured)
+{
+    if (captured) {
+        m_noCaptureHalfMoveCount = 0;
+        m_lowMaterialNoProgressHalfMoveCount = 0;
+    } else {
+        ++m_noCaptureHalfMoveCount;
+        if (isLowMaterialPosition()) {
+            ++m_lowMaterialNoProgressHalfMoveCount;
+        } else {
+            m_lowMaterialNoProgressHalfMoveCount = 0;
+        }
+    }
+
+    m_noCaptureCountHistory.append(m_noCaptureHalfMoveCount);
+    m_lowMaterialNoProgressCountHistory.append(m_lowMaterialNoProgressHalfMoveCount);
+}
+
+void ChessBoard::recordBoardState(int moveid, int killid)
 {
     MoveTrace trace;
     trace.moverRed = isRed(moveid);
     trace.givesCheck = isSideInCheck(m_bIsRed);
+    trace.captures = (killid != -1);
     trace.chaseTargets = chaseTargetsForPiece(moveid);
+    updateNoProgressCounters(trace.captures);
 
     m_moveTraces.append(trace);
     m_positionHistory.append(boardSignature());
@@ -737,17 +946,23 @@ bool ChessBoard::sideAllChecks(const QVector<MoveTrace>& traces, bool redSide) c
 bool ChessBoard::sideAllChases(const QVector<MoveTrace>& traces, bool redSide) const
 {
     bool found = false;
+    bool foundChase = false;
     QSet<int> commonTargets;
 
     for (const MoveTrace& trace : traces) {
         if (trace.moverRed != redSide)
             continue;
 
-        if (trace.givesCheck || trace.chaseTargets.isEmpty())
+        if (trace.givesCheck) {
+            found = true;
+            continue;
+        }
+        if (trace.chaseTargets.isEmpty())
             return false;
 
-        if (!found) {
+        if (!foundChase) {
             commonTargets = trace.chaseTargets;
+            foundChase = true;
             found = true;
         } else {
             commonTargets.intersect(trace.chaseTargets);
@@ -757,10 +972,95 @@ bool ChessBoard::sideAllChases(const QVector<MoveTrace>& traces, bool redSide) c
             return false;
     }
 
-    return found && !commonTargets.isEmpty();
+    return found && foundChase && !commonTargets.isEmpty();
 }
 
-bool ChessBoard::detectRepeatedOutcome(GameResult& result, QString& message)
+int ChessBoard::sideWeakAttackingMaterialCount(bool redSide) const
+{
+    int count = 0;
+    for (const ChessPieces& piece : m_ChessPieces) {
+        if (piece.m_bDead || piece.m_bRed != redSide)
+            continue;
+
+        switch (piece.m_emType) {
+        case ChessPieces::MA:
+        case ChessPieces::PAO:
+        case ChessPieces::BING:
+            ++count;
+            break;
+        default:
+            break;
+        }
+    }
+
+    return count;
+}
+
+bool ChessBoard::isLowMaterialPosition() const
+{
+    for (const ChessPieces& piece : m_ChessPieces) {
+        if (!piece.m_bDead && piece.m_emType == ChessPieces::CHE)
+            return false;
+    }
+
+    return sideWeakAttackingMaterialCount(true) <= 1
+        && sideWeakAttackingMaterialCount(false) <= 1;
+}
+
+bool ChessBoard::sideHasAttackingMaterial(bool redSide) const
+{
+    for (const ChessPieces& piece : m_ChessPieces) {
+        if (piece.m_bDead || piece.m_bRed != redSide)
+            continue;
+
+        switch (piece.m_emType) {
+        case ChessPieces::MA:
+        case ChessPieces::CHE:
+        case ChessPieces::PAO:
+        case ChessPieces::BING:
+            return true;
+        default:
+            break;
+        }
+    }
+
+    return false;
+}
+
+bool ChessBoard::hasInsufficientMaterial() const
+{
+    return !sideHasAttackingMaterial(true) && !sideHasAttackingMaterial(false);
+}
+
+bool ChessBoard::applyDrawPieceCountTiebreak(GameResult& result, GameOverReason reason, QString& message) const
+{
+    if (result != GameResult::Draw)
+        return false;
+
+    const int redAlive = countAlivePieces(true);
+    const int blackAlive = countAlivePieces(false);
+    if (redAlive == blackAlive)
+        return false;
+
+    if (redAlive > blackAlive) {
+        result = GameResult::RedWin;
+        message = QStringLiteral("%1 当前红方存活子数 %2，多于黑方 %3，红方胜利.")
+                      .arg(message)
+                      .arg(redAlive)
+                      .arg(blackAlive);
+    } else {
+        result = GameResult::BlackWin;
+        message = QStringLiteral("%1 当前黑方存活子数 %2，多于红方 %3，黑方胜利.")
+                      .arg(message)
+                      .arg(blackAlive)
+                      .arg(redAlive);
+    }
+
+    Q_UNUSED(reason);
+    return true;
+}
+
+bool ChessBoard::detectRepeatedOutcome(GameResult& result, GameOverReason& reason, QString& message)
 {
     if (m_positionHistory.size() < 3)
         return false;
@@ -793,11 +1093,13 @@ bool ChessBoard::detectRepeatedOutcome(GameResult& result, QString& message)
     const bool blackLongCheck = sideAllChecks(cycle, false);
     if (redLongCheck && !blackLongCheck) {
         result = GameResult::BlackWin;
+        reason = GameOverReason::PerpetualCheck;
         message = QStringLiteral("本局结束，红方长将判负，黑方胜利.");
         return true;
     }
     if (blackLongCheck && !redLongCheck) {
         result = GameResult::RedWin;
+        reason = GameOverReason::PerpetualCheck;
         message = QStringLiteral("本局结束，黑方长将判负，红方胜利.");
         return true;
     }
@@ -806,16 +1108,19 @@ bool ChessBoard::detectRepeatedOutcome(GameResult& result, QString& message)
     const bool blackLongChase = sideAllChases(cycle, false);
     if (redLongChase && !blackLongChase) {
         result = GameResult::BlackWin;
+        reason = GameOverReason::PerpetualChase;
         message = QStringLiteral("本局结束，红方长捉判负，黑方胜利.");
         return true;
     }
     if (blackLongChase && !redLongChase) {
         result = GameResult::RedWin;
+        reason = GameOverReason::PerpetualChase;
         message = QStringLiteral("本局结束，黑方长捉判负，红方胜利.");
         return true;
     }
 
     result = GameResult::Draw;
+    reason = GameOverReason::Repetition;
     message = QStringLiteral("本局结束，重复局面判和.");
     return true;
 }
@@ -824,32 +1129,62 @@ ChessBoard::GameResult ChessBoard::detectGameResult(bool includeBoardState, QStr
 {
     clearLastGameResult();
     GameResult result = GameResult::None;
+    GameOverReason reason = GameOverReason::None;
 
     if ((m_ChessPieces[4].m_bDead && !m_ChessPieces[20].m_bDead) || errCnt[0] >= maxErrCnt) {
         result = GameResult::RedWin;
-        message = errCnt[0] >= maxErrCnt
-            ? QStringLiteral("本局结束，黑方累计 3 次违规，红方胜利.")
-            : QStringLiteral("本局结束，红方胜利.");
+        if (errCnt[0] >= maxErrCnt) {
+            reason = GameOverReason::ViolationLimit;
+            message = QStringLiteral("本局结束，黑方累计 3 次违规，红方胜利.");
+        } else {
+            reason = GameOverReason::Checkmate;
+            message = QStringLiteral("本局结束，红方胜利.");
+        }
     } else if ((!m_ChessPieces[4].m_bDead && m_ChessPieces[20].m_bDead) || errCnt[1] >= maxErrCnt) {
         result = GameResult::BlackWin;
-        message = errCnt[1] >= maxErrCnt
-            ? QStringLiteral("本局结束，红方累计 3 次违规，黑方胜利.")
-            : QStringLiteral("本局结束，黑方胜利.");
+        if (errCnt[1] >= maxErrCnt) {
+            reason = GameOverReason::ViolationLimit;
+            message = QStringLiteral("本局结束，红方累计 3 次违规，黑方胜利.");
+        } else {
+            reason = GameOverReason::Checkmate;
+            message = QStringLiteral("本局结束，黑方胜利.");
+        }
     } else if (includeBoardState) {
         if (!hasAnyLegalMove(m_bIsRed)) {
             const bool checked = isSideInCheck(m_bIsRed);
             const QString loser = m_bIsRed ? QStringLiteral("红") : QStringLiteral("黑");
             const QString winner = m_bIsRed ? QStringLiteral("黑") : QStringLiteral("红");
             result = m_bIsRed ? GameResult::BlackWin : GameResult::RedWin;
+            reason = checked ? GameOverReason::Checkmate : GameOverReason::Stalemate;
             message = checked
                 ? QStringLiteral("本局结束，%1方被将死，%2方胜利.").arg(loser, winner)
                 : QStringLiteral("本局结束，%1方困毙，%2方胜利.").arg(loser, winner);
-        } else if (detectRepeatedOutcome(result, message)) {
-            // result/message already assigned
+        } else if (!detectRepeatedOutcome(result, reason, message)) {
+            if (m_insufficientMaterialDrawEnabled && hasInsufficientMaterial()) {
+                result = GameResult::Draw;
+                reason = GameOverReason::InsufficientMaterial;
+                message = QStringLiteral("本局结束，双方均无进攻子力，判定和棋.");
+            } else if (m_lowMaterialNoProgressHalfMoves > 0
+                       && m_lowMaterialNoProgressHalfMoveCount >= m_lowMaterialNoProgressHalfMoves) {
+                result = GameResult::Draw;
+                reason = GameOverReason::LowMaterialNoProgress;
+                message = QStringLiteral("本局结束，低子力残局无进展，判定和棋.");
+            } else if (m_noCaptureHalfMoves > 0 && m_noCaptureHalfMoveCount >= m_noCaptureHalfMoves) {
+                result = GameResult::Draw;
+                reason = GameOverReason::NoCaptureLimit;
+                message = QStringLiteral("本局结束，连续无吃子达到上限，判定和棋.");
+            } else if (m_maxHalfMoves > 0 && m_ChessSteps.size() >= m_maxHalfMoves) {
+                result = GameResult::Draw;
+                reason = GameOverReason::MaxMoves;
+                message = QStringLiteral("本局结束，达到最大步数，判定和棋.");
+            }
         }
     }
 
+    applyDrawPieceCountTiebreak(result, reason, message);
+
     m_lastGameResult = result;
+    m_lastGameReason = reason;
     m_lastGameMessage = message;
     return result;
 }
@@ -1285,6 +1620,10 @@ void ChessBoard::tryMoveStone(int killid, int row, int col)
 // 如果目标位置有棋子，则killid为对于棋子id；否则为-1
 bool ChessBoard::tryMoveStone(int nCheckedID, int killid, int row, int col, bool isRed)
 {
+    if (m_bIsOver) {
+        return false;
+    }
+
     if (!canSelect(nCheckedID, isRed) ||  killid != -1 && sameColor(killid, nCheckedID)) {
         return false;
     }
@@ -1303,7 +1642,8 @@ void ChessBoard::doMoveStone(int moveid, int killid, int row, int col, bool pres
 
     killStone(killid);
     moveStone(moveid, row, col);
-    recordBoardState(moveid);
+    updateAlivePieceDisplay();
+    recordBoardState(moveid, killid);
     QString message;
     detectGameResult(true, message);
     if (presentResult) {
@@ -1376,6 +1716,7 @@ void ChessBoard::backOne()
     ChessStep* step = this->m_ChessSteps.last();
     m_ChessSteps.removeLast();
     back(step);
+    updateAlivePieceDisplay();
 
     update();
     delete step;
@@ -1388,6 +1729,16 @@ void ChessBoard::backOne()
     if (m_positionHistory.size() > 1) {
         m_positionHistory.removeLast();
     }
+    if (m_noCaptureCountHistory.size() > 1) {
+        m_noCaptureCountHistory.removeLast();
+    }
+    if (m_lowMaterialNoProgressCountHistory.size() > 1) {
+        m_lowMaterialNoProgressCountHistory.removeLast();
+    }
+    m_noCaptureHalfMoveCount = m_noCaptureCountHistory.isEmpty() ? 0 : m_noCaptureCountHistory.last();
+    m_lowMaterialNoProgressHalfMoveCount = m_lowMaterialNoProgressCountHistory.isEmpty()
+        ? 0
+        : m_lowMaterialNoProgressCountHistory.last();
 
     // 悔棋到第0步时停止计时器
     if (m_ChessSteps.size() == 0 && m_bTimerAutoStarted) {
@@ -1430,18 +1781,14 @@ void ChessBoard::on_pushButton_start_clicked()
 
 void ChessBoard::on_pushButton_reset_clicked()
 {
-    pauseGameTimer();    //计时器停止
-    m_timeRecord->setHMS(0,0,0); //时间设为0
-    ui->lcdNumber->display(m_timeRecord->toString("hh:mm:ss")); //显示00:00:00
-    ui->pushButton_start->setText("开始");
-    ui->pushButton_start->setEnabled(true);
-    m_bTimerAutoStarted = false;
+    resetElapsedTimer();
 }
 
 void ChessBoard::on_pushButton_restart_clicked()
 {
     init();
     updateViolationDisplay();
+    updateAlivePieceDisplay();
     on_pushButton_reset_clicked();
     update();
 }

@@ -41,6 +41,7 @@ void PuzzleGame::loadPuzzle(const PuzzleConfig& config)
     m_bIsShowStep = true;
     m_bTimerAutoStarted = false;
 
+    updateAlivePieceDisplay();
     update();
 
     // 如果AI先手，立即让AI走棋

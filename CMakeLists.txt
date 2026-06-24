@@ -162,6 +162,8 @@ foreach(it ${folders_to_copy})
     file(COPY ${copy_source_dir} DESTINATION ${traget_root})
 endforeach()
 
+file(COPY "${CMAKE_SOURCE_DIR}/config.ini" DESTINATION "${EXECUTABLE_OUTPUT_PATH}")
+
 #file(COPY "${CMAKE_SOURCE_DIR}/xconfig.ini" DESTINATION "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 #******************************************* **********************************************
 

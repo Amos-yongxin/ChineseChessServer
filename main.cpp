@@ -14,7 +14,10 @@
 //-------------------------------------------------
 
 #include <QApplication>
+#include <QCoreApplication>
+#include <QStringList>
 #include "ChooseMainWindow.h"
+#include "NetworkGame.h"
 
 /***
  *  佛曰:
@@ -51,6 +54,15 @@ int main(int argc, char *argv[])
     qApp->setOrganizationName(QStringLiteral("XMuli"));                 // 因多处使用 QSettings，故声明组织等信息
     qApp->setOrganizationDomain(QStringLiteral("github.com/XMuli"));
     QApplication a(argc, argv);
+
+    const QStringList args = QCoreApplication::arguments();
+    if (args.contains(QStringLiteral("--network-server"))) {
+        NetworkGame server(true);
+        server.showNetworkGui(true);
+        server.setWindowTitle(QStringLiteral("双人网络对战 [服务器] %1").arg(XPROJECT_VERSION));
+        server.show();
+        return a.exec();
+    }
 
     ChooseMainWindow c;
     c.show();

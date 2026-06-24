@@ -15,10 +15,13 @@
 #include <QSignalBlocker>
 #include <QComboBox>
 #include <QSpinBox>
+#include <QPushButton>
+#include <QSettings>
 #include <algorithm>
 #include <iterator>
 
 namespace {
+constexpr quint8 kNewRoundPacketType = 0xFA;
 constexpr quint8 kGameOverPacketType = 0xFD;
 constexpr quint8 kTestCommandPacketType = 0xFC;
 constexpr quint8 kTestCommandLoadPreset = 0x01;
@@ -66,6 +69,24 @@ const QVector<TestPreset>& testPresets()
                 {16, 1, 3},
                 {24, 2, 5},
                 {20, 9, 4},
+            }
+        },
+        {
+            3,
+            true,
+            {
+                {4, 0, 4},
+                {20, 9, 3},
+            }
+        },
+        {
+            4,
+            true,
+            {
+                {4, 0, 3},
+                {20, 9, 5},
+                {7, 2, 8},
+                {23, 7, 0},
             }
         },
     };
@@ -120,6 +141,26 @@ QString interfaceLabel(int priority)
     case 1: return QStringLiteral("Ethernet");
     default: return QStringLiteral("Other");
     }
+}
+
+QString formatDuration(int totalSeconds)
+{
+    if (totalSeconds <= 0)
+        return {};
+
+    const int hours = totalSeconds / 3600;
+    const int minutes = (totalSeconds % 3600) / 60;
+    const int seconds = totalSeconds % 60;
+    if (hours > 0) {
+        return QStringLiteral("%1:%2:%3")
+            .arg(hours, 2, 10, QChar('0'))
+            .arg(minutes, 2, 10, QChar('0'))
+            .arg(seconds, 2, 10, QChar('0'));
+    }
+
+    return QStringLiteral("%1:%2")
+        .arg(minutes, 2, 10, QChar('0'))
+        .arg(seconds, 2, 10, QChar('0'));
 }
 
 QList<IpCandidate> collectIpCandidates()
@@ -194,11 +235,32 @@ NetworkGame::NetworkGame(bool isServer, bool localIsRed)
     redTcpSocket = nullptr;
     blackTcpSocket = nullptr;
     m_tcpSocket = nullptr;
+    m_moveTimer = nullptr;
+    m_gameDurationTimer = nullptr;
+    m_moveTimerActive = false;
+    m_moveTimerSideRed = true;
+    m_moveTimerStepCount = -1;
+    m_moveTimeoutSec = 0;
+    m_maxGameDurationSec = 0;
+    m_configPort = 12345;
 
     QNetworkProxyFactory::setUseSystemConfiguration(false);
 
     initUI();
     if (m_isServerHost) {
+        loadGameConfig();
+        updateGameLimitDisplay();
+        {
+            QSignalBlocker blocker(ChessBoard::ui->sbPort);
+            ChessBoard::ui->sbPort->setValue(m_configPort);
+        }
+        m_moveTimer = new QTimer(this);
+        m_moveTimer->setSingleShot(true);
+        m_moveTimer->setTimerType(Qt::PreciseTimer);
+        connect(m_moveTimer, &QTimer::timeout, this, &NetworkGame::onMoveTimeout);
+        m_gameDurationTimer = new QTimer(this);
+        m_gameDurationTimer->setSingleShot(true);
+        connect(m_gameDurationTimer, &QTimer::timeout, this, &NetworkGame::onGameDurationTimeout);
         m_tcpServer = new QTcpServer(this);
         onBtnTryConnect();
         connect(m_tcpServer, &QTcpServer::newConnection, this, &NetworkGame::slotNewConnection);
@@ -206,16 +268,28 @@ NetworkGame::NetworkGame(bool isServer, bool localIsRed)
         m_tcpSocket = new QTcpSocket(this);
         connect(m_tcpSocket, &QTcpSocket::readyRead, this, &NetworkGame::slotClientReadyRead);
         connect(m_tcpSocket, &QTcpSocket::disconnected, this, [this]() {
+            if (m_tcpSocket) {
+                m_clientBuffer.append(m_tcpSocket->readAll());
+                processClientBuffer();
+            }
+            const bool gameEnded = m_bIsOver;
             m_clientHandshakeDone = false;
             m_waitingForAck = false;
             m_expectOptionalGameOver = false;
             m_clientBuffer.clear();
-            updateConnectionStatus(QStringLiteral("与服务器的连接已断开"));
+            if (!gameEnded)
+                updateConnectionStatus(QStringLiteral("与服务器的连接已断开"));
+            stopNetworkRoundTimers();
         });
+        updateGameLimitDisplay();
     }
     connect(ChessBoard::ui->btnTcpConnect, &QPushButton::released, this, &NetworkGame::onBtnTryConnect);
     connect(ChessBoard::ui->comboIp, &QComboBox::currentTextChanged, this, &NetworkGame::handleServerEndpointChange);
     connect(ChessBoard::ui->sbPort, static_cast<void(QSpinBox::*)(int)>(&QSpinBox::valueChanged), this, &NetworkGame::handleServerEndpointChange);
+    if (ChessBoard::ui->pushButton_restart) {
+        disconnect(ChessBoard::ui->pushButton_restart, nullptr, this, nullptr);
+        connect(ChessBoard::ui->pushButton_restart, &QPushButton::released, this, &NetworkGame::onNetworkRestartClicked);
+    }
     updateConnectionStatus();
 }
 
@@ -228,10 +302,16 @@ void NetworkGame::initUI()
     if (m_isServerHost) {
         ui->networkGroup->setTitle("服务器监听的IP和Port");
         ui->btnTcpConnect->setText("监听");
+        const QString anyIpv4 = QStringLiteral("0.0.0.0");
         const QList<IpCandidate> candidates = collectIpCandidates();
         QStringList ipList;
-        std::transform(candidates.cbegin(), candidates.cend(), std::back_inserter(ipList), [](const IpCandidate& c){ return c.ip; });
-        populateLocalIpChoices(ipList, ipList.isEmpty() ? QStringLiteral("127.0.0.1") : ipList.first());
+        ipList << anyIpv4 << QStringLiteral("127.0.0.1");
+        for (const IpCandidate& candidate : candidates) {
+            if (!ipList.contains(candidate.ip)) {
+                ipList.append(candidate.ip);
+            }
+        }
+        populateLocalIpChoices(ipList, preservedIp.isEmpty() ? anyIpv4 : preservedIp);
         ui->comboIp->setEditable(false);
         ui->comboIp->setEnabled(true);
         ui->comboIp->setStyleSheet(QString());
@@ -321,6 +401,13 @@ void NetworkGame::slotNewConnection()
         QTcpSocket* socket = m_tcpServer->nextPendingConnection();
         if (!socket)
             continue;
+
+        if (bothRolesReady()) {
+            updateConnectionStatus(QStringLiteral("对局已满，拒绝新的客户端连接"));
+            socket->disconnectFromHost();
+            socket->deleteLater();
+            continue;
+        }
 
         m_serverBuffers.insert(socket, QByteArray());
         connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
@@ -429,12 +516,16 @@ void NetworkGame::processServerPacket(QTcpSocket* fromTcpSocket, const QByteArra
     const bool isRed = (actorRole == Role::Red);
     const quint8 packetType = static_cast<quint8>(packet[0]);
     if (packetType == kTestCommandPacketType) {
-        const quint8 command = static_cast<quint8>(packet[1]);
-        const quint8 presetId = static_cast<quint8>(packet[2]);
         char res = -1;
-        if (command == kTestCommandLoadPreset && loadTestPreset(presetId)) {
-            res = 1;
-        }
+        updateConnectionStatus(QStringLiteral("已拒绝测试命令：正式对局不允许客户端修改局面"));
+        fromTcpSocket->write(&res, 1);
+        fromTcpSocket->flush();
+        return;
+    }
+
+    if (m_bIsOver) {
+        char res = -1;
+        updateConnectionStatus(QStringLiteral("已拒绝走子：当前棋局已经结束"));
         fromTcpSocket->write(&res, 1);
         fromTcpSocket->flush();
         return;
@@ -443,21 +534,65 @@ void NetworkGame::processServerPacket(QTcpSocket* fromTcpSocket, const QByteArra
     const int nCheckedID = static_cast<quint8>(packet[0]);
     const int nRow = static_cast<quint8>(packet[1]);
     const int nCol = static_cast<quint8>(packet[2]);
+
+    if (nCheckedID < 0 || nCheckedID >= 32 || nRow < 0 || nRow >= 10 || nCol < 0 || nCol >= 9) {
+        char res = -1;
+        updateConnectionStatus(QStringLiteral("已拒绝非法走子包：id=%1 row=%2 col=%3")
+                                   .arg(nCheckedID)
+                                   .arg(nRow)
+                                   .arg(nCol));
+        fromTcpSocket->write(&res, 1);
+        fromTcpSocket->flush();
+        return;
+    }
+
+    if (isRed != m_bIsRed) {
+        char res = -1;
+        const QString side = isRed ? QStringLiteral("红方") : QStringLiteral("黑方");
+        const QString waiting = m_bIsRed ? QStringLiteral("红方") : QStringLiteral("黑方");
+        updateConnectionStatus(QStringLiteral("%1 抢先出子，当前应由 %2 行动，已拒绝（不计犯规）")
+                                   .arg(side, waiting));
+        ensureMoveTimerRunningForCurrentTurn();
+        fromTcpSocket->write(&res, 1);
+        fromTcpSocket->flush();
+        return;
+    }
+
     const int killid = findOccupantId(nRow, nCol);
     char res = 1;
     if (!ChessBoard::tryMoveStone(nCheckedID, killid, nRow, nCol, isRed)) {
         res = -1;
         errCnt[isRed]++;
         updateViolationDisplay();
+        const QString side = isRed ? QStringLiteral("红方") : QStringLiteral("黑方");
+        updateConnectionStatus(QStringLiteral("%1 犯规（%2/%3）：非法走子 id=%4 → (%5,%6)")
+                                   .arg(side)
+                                   .arg(errCnt[isRed])
+                                   .arg(maxErrCnt)
+                                   .arg(nCheckedID)
+                                   .arg(nRow)
+                                   .arg(nCol));
         QString message;
         detectGameResult(false, message);
         // 返回1，执行成功，返回-1，执行失败
         fromTcpSocket->write(&res, 1);
         fromTcpSocket->flush();
         sendGameOverPacket();
-        presentLastGameResult();
+        if (lastGameResult() != GameResult::None) {
+            stopNetworkRoundTimers();
+            presentLastGameResult();
+        } else {
+            ensureMoveTimerRunningForCurrentTurn();
+        }
         return;
     }
+    const bool gameEnded = lastGameResult() != GameResult::None;
+    if (gameEnded) {
+        stopNetworkRoundTimers();
+    } else {
+        restartMoveTimer();
+    }
+
     fromTcpSocket->write(&res, 1);
     if (toTcpSocket) {
         toTcpSocket->write(packet, 3);
@@ -592,15 +727,31 @@ void NetworkGame::finalizeHandshakeIfReady()
     if (!bothRolesReady())
         return;
 
+    if (m_tcpServer && m_tcpServer->isListening()) {
+        m_tcpServer->close();
+    }
+
+    QList<QTcpSocket*> waitingSockets;
+    for (QTcpSocket* socket : m_serverBuffers.keys()) {
+        if (!m_serverRoles.contains(socket))
+            waitingSockets.append(socket);
+    }
+    for (QTcpSocket* socket : waitingSockets) {
+        disconnectSocketWithRoleStatus(socket, kRoleStatusOccupied, QStringLiteral("对局已满，监听端口已关闭"));
+    }
+
+    startNetworkRoundTimers();
     sendRoleStatus(redTcpSocket, roleToCode(Role::Red));
     sendRoleStatus(blackTcpSocket, roleToCode(Role::Black));
-    updateConnectionStatus(QStringLiteral("角色握手完成：red 与 black 已就绪，可以开始对局"));
+    updateConnectionStatus(QStringLiteral("角色握手完成：red 与 black 已就绪，监听端口已关闭，可以开始对局"));
 }
 
 void NetworkGame::handleSocketDisconnected(QTcpSocket* socket)
 {
     if (!socket)
         return;
+
+    const bool wasActiveGame = bothRolesReady() && !m_bIsOver;
 
     m_serverBuffers.remove(socket);
     const Role role = m_serverRoles.take(socket);
@@ -609,10 +760,32 @@ void NetworkGame::handleSocketDisconnected(QTcpSocket* socket)
     if (role == Role::Black && blackTcpSocket == socket)
         blackTcpSocket = nullptr;
 
+    socket->deleteLater();
+
+    if (wasActiveGame && (role == Role::Red || role == Role::Black)) {
+        const bool redDisconnected = (role == Role::Red);
+        m_lastGameResult = redDisconnected ? GameResult::BlackWin : GameResult::RedWin;
+        m_lastGameReason = GameOverReason::Disconnect;
+        m_lastGameMessage = redDisconnected
+            ? QStringLiteral("本局结束，红方断开连接，黑方胜利.")
+            : QStringLiteral("本局结束，黑方断开连接，红方胜利.");
+
+        const QString finalMessage = m_lastGameMessage;
+        updateConnectionStatus(finalMessage);
+        stopNetworkRoundTimers();
+        sendGameOverPacket();
+        presentLastGameResult();
+        clearServerClientsForNextGroup();
+        updateConnectionStatus(QStringLiteral("%1 已结束本组连接，监听端口保持关闭，请重新点击监听等待下一组。")
+                                   .arg(finalMessage));
+        return;
+    }
+
     updateConnectionStatus(role == Role::None
                                ? QStringLiteral("有客户端断开连接")
                                : QStringLiteral("%1 已断开连接").arg(roleLabel(role)));
-    socket->deleteLater();
+    if (role == Role::Red || role == Role::Black)
+        stopNetworkRoundTimers();
 }
 
 void NetworkGame::processClientBuffer()
@@ -634,6 +807,8 @@ void NetworkGame::processClientBuffer()
             if (status == roleToCode(m_localRole)) {
                 m_clientHandshakeDone = true;
                 updateConnectionStatus(roleStatusText(status));
+                resetElapsedTimer();
+                startElapsedTimer();
                 continue;
             }
 
@@ -643,15 +818,45 @@ void NetworkGame::processClientBuffer()
             return;
         }
 
+        if (!m_clientBuffer.isEmpty() && static_cast<quint8>(m_clientBuffer[0]) == kNewRoundPacketType) {
+            if (m_clientBuffer.size() < 3)
+                return;
+
+            m_clientBuffer.remove(0, 3);
+            handleRemoteNewRound();
+            continue;
+        }
+
+        if (!m_clientBuffer.isEmpty() && static_cast<quint8>(m_clientBuffer[0]) == kGameOverPacketType) {
+            if (m_clientBuffer.size() < 3)
+                return;
+
+            const quint8 code = static_cast<quint8>(m_clientBuffer[1]);
+            const quint8 reason = static_cast<quint8>(m_clientBuffer[2]);
+            m_clientBuffer.remove(0, 3);
+            handleRemoteGameOver(code, reason);
+            continue;
+        }
+
+        if (m_bIsOver) {
+            updateConnectionStatus(QStringLiteral("棋局已结束，收到非新局/终局数据，连接已断开"));
+            if (m_tcpSocket)
+                m_tcpSocket->disconnectFromHost();
+            return;
+        }
+
         if (m_expectOptionalGameOver) {
-            if (m_clientBuffer.size() >= 2 && static_cast<quint8>(m_clientBuffer[0]) == kGameOverPacketType) {
-                const quint8 code = static_cast<quint8>(m_clientBuffer[1]);
-                m_clientBuffer.remove(0, 2);
-                m_expectOptionalGameOver = false;
-                handleRemoteGameOver(code);
-                continue;
-            }
             if (m_clientBuffer.isEmpty())
+                return;
+
+            const quint8 first = static_cast<quint8>(m_clientBuffer[0]);
+            if (first > 31) {
+                updateConnectionStatus(QStringLiteral("收到非法协议包类型：%1，连接已断开").arg(first));
+                if (m_tcpSocket)
+                    m_tcpSocket->disconnectFromHost();
+                return;
+            }
+            if (m_clientBuffer.size() < 3)
                 return;
 
             m_expectOptionalGameOver = false;
@@ -676,18 +881,13 @@ void NetworkGame::processClientBuffer()
                 backOne();
                 m_nSelectID = -1;
                 update();
-                updateConnectionStatus(QStringLiteral("服务器拒绝本步，已回滚本地走子"));
+                m_expectOptionalGameOver = false;
+                updateConnectionStatus(QStringLiteral("服务器拒绝本步，已回滚本地走子，仍由你行动"));
+                continue;
             } else {
                 updateConnectionStatus(QStringLiteral("服务器确认本步"));
             }
             m_expectOptionalGameOver = true;
-            continue;
-        }
-
-        if (m_clientBuffer.size() >= 2 && static_cast<quint8>(m_clientBuffer[0]) == kGameOverPacketType) {
-            const quint8 code = static_cast<quint8>(m_clientBuffer[1]);
-            m_clientBuffer.remove(0, 2);
-            handleRemoteGameOver(code);
             continue;
         }
 
@@ -713,30 +913,67 @@ void NetworkGame::processClientBuffer()
     }
 }
 
-void NetworkGame::handleRemoteGameOver(quint8 code)
+void NetworkGame::handleRemoteGameOver(quint8 code, quint8 reason)
 {
-    QString message;
+    m_waitingForAck = false;
+    m_expectOptionalGameOver = false;
+    QString resultText;
     switch (code) {
     case 1:
         m_lastGameResult = GameResult::RedWin;
-        message = QStringLiteral("本局结束，红方胜利.");
+        resultText = QStringLiteral("红方胜利");
         break;
     case 2:
         m_lastGameResult = GameResult::BlackWin;
-        message = QStringLiteral("本局结束，黑方胜利.");
+        resultText = QStringLiteral("黑方胜利");
         break;
     case 3:
         m_lastGameResult = GameResult::Draw;
-        message = QStringLiteral("本局结束，双方和棋.");
+        resultText = QStringLiteral("双方和棋");
         break;
     default:
         updateConnectionStatus(QStringLiteral("收到未知终局结果码：%1").arg(code));
         return;
     }
 
-    m_lastGameMessage = message;
-    updateConnectionStatus(QStringLiteral("收到终局通知：%1").arg(message));
+    QString reasonText;
+    switch (static_cast<GameOverReason>(reason)) {
+    case GameOverReason::Checkmate:       reasonText = QStringLiteral("将死"); break;
+    case GameOverReason::Stalemate:       reasonText = QStringLiteral("困毙"); break;
+    case GameOverReason::PerpetualCheck:  reasonText = QStringLiteral("长将判负"); break;
+    case GameOverReason::PerpetualChase:  reasonText = QStringLiteral("长捉判负"); break;
+    case GameOverReason::Repetition:      reasonText = QStringLiteral("重复局面触发裁定"); break;
+    case GameOverReason::Timeout:         reasonText = QStringLiteral("超时判负"); break;
+    case GameOverReason::ViolationLimit:  reasonText = QStringLiteral("犯规累计判负"); break;
+    case GameOverReason::GameDurationLimit: reasonText = QStringLiteral("达到最长对局时间触发裁定"); break;
+    case GameOverReason::MaxMoves:        reasonText = QStringLiteral("达到最大步数触发裁定"); break;
+    case GameOverReason::InsufficientMaterial: reasonText = QStringLiteral("双方无进攻子力触发裁定"); break;
+    case GameOverReason::NoCaptureLimit:  reasonText = QStringLiteral("连续无吃子触发裁定"); break;
+    case GameOverReason::LowMaterialNoProgress: reasonText = QStringLiteral("低子力残局无进展触发裁定"); break;
+    case GameOverReason::Disconnect:      reasonText = QStringLiteral("对手断线判负"); break;
+    default:                              reasonText = QStringLiteral("未知原因"); break;
+    }
+
+    m_lastGameReason = static_cast<GameOverReason>(reason);
+    m_lastGameMessage = QStringLiteral("本局结束，%1（%2）.").arg(resultText, reasonText);
+    updateConnectionStatus(QStringLiteral("收到终局通知：%1").arg(m_lastGameMessage));
+    pauseElapsedTimer();
     presentLastGameResult();
+}
+
+void NetworkGame::handleRemoteNewRound()
+{
+    m_waitingForAck = false;
+    m_expectOptionalGameOver = false;
+    init();
+    textStepRecord.clear();
+    drawTextStep();
+    updateViolationDisplay();
+    updateAlivePieceDisplay();
+    resetElapsedTimer();
+    startElapsedTimer();
+    update();
+    updateConnectionStatus(QStringLiteral("服务器已开始新一局"));
 }
 
 void NetworkGame::onBtnTryConnect()
@@ -754,6 +991,8 @@ void NetworkGame::onBtnTryConnect()
 
     if (m_isServerHost) {
         if (!m_tcpServer) return;
+        const bool hadClients = redTcpSocket || blackTcpSocket || !m_serverRoles.isEmpty() || !m_serverBuffers.isEmpty();
+        clearServerClientsForNextGroup();
         if (m_tcpServer->isListening()) {
             qDebug() << "Stopping server...";
             m_tcpServer->close();
@@ -769,13 +1008,13 @@ void NetworkGame::onBtnTryConnect()
 
         const quint16 portValue = static_cast<quint16>(ui->sbPort->value());
         if (m_tcpServer->listen(bindAddress, portValue)) {
-            text = QString("Server is listening on \"%1\" port \"%2\" and waiting for red/black role declarations")
-                       .arg(bindAddress.toString())
-                       .arg(portValue);
-            redTcpSocket = nullptr;
-            blackTcpSocket = nullptr;
-            m_serverBuffers.clear();
-            m_serverRoles.clear();
+            text = hadClients
+                ? QString("已断开当前连接，正在监听 \"%1\" 端口 \"%2\"，等待下一组 red/black 加入")
+                      .arg(bindAddress.toString())
+                      .arg(portValue)
+                : QString("Server is listening on \"%1\" port \"%2\" and waiting for red/black role declarations")
+                      .arg(bindAddress.toString())
+                      .arg(portValue);
         } else {
             text = QString("Server failed to start: %1").arg(m_tcpServer->errorString());
         }
@@ -887,6 +1126,7 @@ bool NetworkGame::loadTestPreset(quint8 presetId)
     clearLastGameResult();
     resetRuleTracking();
     updateViolationDisplay();
+    updateAlivePieceDisplay();
     update();
     return true;
 }
@@ -896,17 +1136,282 @@ void NetworkGame::sendGameOverPacket()
     if (lastGameResult() == GameResult::None)
         return;
 
-    const char packet[2] = {
+    const char packet[3] = {
         static_cast<char>(kGameOverPacketType),
         static_cast<char>(lastGameResult()),
+        static_cast<char>(lastGameReason()),
     };
 
     if (redTcpSocket) {
-        redTcpSocket->write(packet, 2);
+        redTcpSocket->write(packet, 3);
         redTcpSocket->flush();
     }
     if (blackTcpSocket) {
-        blackTcpSocket->write(packet, 2);
+        blackTcpSocket->write(packet, 3);
         blackTcpSocket->flush();
     }
+}
+
+void NetworkGame::sendNewRoundPacket()
+{
+    const char packet[3] = {
+        static_cast<char>(kNewRoundPacketType),
+        0,
+        0,
+    };
+
+    if (redTcpSocket) {
+        redTcpSocket->write(packet, 3);
+        redTcpSocket->flush();
+    }
+    if (blackTcpSocket) {
+        blackTcpSocket->write(packet, 3);
+        blackTcpSocket->flush();
+    }
+}
+
+void NetworkGame::loadGameConfig()
+{
+    const QString configPath = QCoreApplication::applicationDirPath() + QStringLiteral("/config.ini");
+    QSettings settings(configPath, QSettings::IniFormat);
+    m_moveTimeoutSec = settings.value(QStringLiteral("Game/move_timeout_sec"), 0).toInt();
+    if (m_moveTimeoutSec < 0)
+        m_moveTimeoutSec = 0;
+    m_maxGameDurationSec = settings.value(QStringLiteral("Game/max_game_duration_sec"), 0).toInt();
+    if (m_maxGameDurationSec < 0)
+        m_maxGameDurationSec = 0;
+    const int maxHalfMoves = qMax(0, settings.value(QStringLiteral("Game/max_half_moves"), 0).toInt());
+    const int noCaptureHalfMoves = qMax(0, settings.value(QStringLiteral("Game/no_capture_half_moves"), 0).toInt());
+    const int lowMaterialNoProgressHalfMoves = qMax(0, settings.value(QStringLiteral("Game/low_material_no_progress_half_moves"), 0).toInt());
+    const bool insufficientMaterialDraw = settings.value(QStringLiteral("Game/insufficient_material_draw"), false).toBool();
+    setMaxHalfMoves(maxHalfMoves);
+    setNoCaptureHalfMoves(noCaptureHalfMoves);
+    setLowMaterialNoProgressHalfMoves(lowMaterialNoProgressHalfMoves);
+    setInsufficientMaterialDrawEnabled(insufficientMaterialDraw);
+    m_configPort = settings.value(QStringLiteral("Server/port"), 12345).toInt();
+    if (m_configPort < 1 || m_configPort > 65535)
+        m_configPort = 12345;
+    qDebug() << "已加载配置: move_timeout_sec =" << m_moveTimeoutSec
+             << ", max_game_duration_sec =" << m_maxGameDurationSec
+             << ", max_half_moves =" << maxHalfMoves
+             << ", no_capture_half_moves =" << noCaptureHalfMoves
+             << ", low_material_no_progress_half_moves =" << lowMaterialNoProgressHalfMoves
+             << ", insufficient_material_draw =" << insufficientMaterialDraw
+             << ", port =" << m_configPort;
+    updateGameLimitDisplay();
+}
+
+void NetworkGame::restartMoveTimer()
+{
+    if (!m_moveTimer || m_moveTimeoutSec <= 0 || m_bIsOver || !bothRolesReady()) {
+        m_moveTimerActive = false;
+        return;
+    }
+
+    m_moveTimerSideRed = m_bIsRed;
+    m_moveTimerStepCount = m_ChessSteps.size();
+    m_moveTimerActive = true;
+    m_moveTimerClock.restart();
+    m_moveTimer->start(m_moveTimeoutSec * 1000);
+}
+
+void NetworkGame::ensureMoveTimerRunningForCurrentTurn()
+{
+    if (!m_isServerHost || !m_moveTimer || m_moveTimeoutSec <= 0 || m_bIsOver || !bothRolesReady())
+        return;
+
+    if (!m_moveTimerActive || m_moveTimerStepCount != m_ChessSteps.size() || m_moveTimerSideRed != m_bIsRed) {
+        restartMoveTimer();
+        return;
+    }
+
+    const qint64 timeoutMs = static_cast<qint64>(m_moveTimeoutSec) * 1000;
+    const qint64 elapsedMs = m_moveTimerClock.isValid() ? m_moveTimerClock.elapsed() : 0;
+    if (elapsedMs >= timeoutMs) {
+        if (m_moveTimer->isActive())
+            m_moveTimer->stop();
+        QTimer::singleShot(0, this, &NetworkGame::onMoveTimeout);
+        return;
+    }
+
+    if (!m_moveTimer->isActive()) {
+        m_moveTimer->start(static_cast<int>(qMax<qint64>(1, timeoutMs - elapsedMs)));
+    }
+}
+
+void NetworkGame::stopMoveTimer()
+{
+    if (m_moveTimer)
+        m_moveTimer->stop();
+    m_moveTimerActive = false;
+    m_moveTimerStepCount = -1;
+}
+
+void NetworkGame::startGameDurationTimer()
+{
+    if (!m_gameDurationTimer || m_maxGameDurationSec <= 0 || m_gameDurationTimer->isActive() || m_bIsOver)
+        return;
+    m_gameDurationTimer->start(m_maxGameDurationSec * 1000);
+}
+
+void NetworkGame::stopGameDurationTimer()
+{
+    if (m_gameDurationTimer)
+        m_gameDurationTimer->stop();
+}
+
+void NetworkGame::startNetworkRoundTimers()
+{
+    if (m_isServerHost) {
+        startGameDurationTimer();
+        restartMoveTimer();
+    }
+    startElapsedTimer();
+}
+
+void NetworkGame::stopNetworkRoundTimers()
+{
+    stopMoveTimer();
+    stopGameDurationTimer();
+    pauseElapsedTimer();
+}
+
+void NetworkGame::resetNetworkRound(bool startTimers)
+{
+    stopNetworkRoundTimers();
+    init();
+    textStepRecord.clear();
+    drawTextStep();
+    updateViolationDisplay();
+    updateAlivePieceDisplay();
+    resetElapsedTimer();
+    update();
+
+    if (startTimers) {
+        startNetworkRoundTimers();
+    }
+}
+
+void NetworkGame::clearServerClientsForNextGroup()
+{
+    if (!m_isServerHost)
+        return;
+
+    stopNetworkRoundTimers();
+
+    QList<QTcpSocket*> sockets;
+    auto addSocket = [&sockets](QTcpSocket* socket) {
+        if (socket && !sockets.contains(socket))
+            sockets.append(socket);
+    };
+
+    addSocket(redTcpSocket);
+    addSocket(blackTcpSocket);
+    for (QTcpSocket* socket : m_serverRoles.keys()) {
+        addSocket(socket);
+    }
+    for (QTcpSocket* socket : m_serverBuffers.keys()) {
+        addSocket(socket);
+    }
+
+    m_serverBuffers.clear();
+    m_serverRoles.clear();
+    redTcpSocket = nullptr;
+    blackTcpSocket = nullptr;
+
+    for (QTcpSocket* socket : sockets) {
+        disconnect(socket, nullptr, this, nullptr);
+        socket->disconnectFromHost();
+        socket->deleteLater();
+    }
+
+    init();
+    textStepRecord.clear();
+    drawTextStep();
+    updateViolationDisplay();
+    updateAlivePieceDisplay();
+    resetElapsedTimer();
+    update();
+}
+
+void NetworkGame::updateGameLimitDisplay()
+{
+    if (m_isServerHost) {
+        if (m_maxGameDurationSec > 0) {
+            setGameLimitText(QStringLiteral("最长对局：%1，达到后触发终局裁定").arg(formatDuration(m_maxGameDurationSec)));
+        } else {
+            setGameLimitText(QStringLiteral("最长对局：未启用"));
+        }
+    } else {
+        setGameLimitText(QStringLiteral("最长对局：以服务器配置为准"));
+    }
+}
+
+void NetworkGame::onNetworkRestartClicked()
+{
+    if (!m_isServerHost) {
+        updateConnectionStatus(QStringLiteral("请等待服务器重新开局"));
+        return;
+    }
+
+    loadGameConfig();
+    const bool ready = bothRolesReady();
+    resetNetworkRound(ready);
+    if (ready) {
+        sendNewRoundPacket();
+    }
+    updateConnectionStatus(ready
+                               ? QStringLiteral("已重置棋局并开始新一局")
+                               : QStringLiteral("已重置棋局，等待 red/black 加入"));
+}
+
+void NetworkGame::onMoveTimeout()
+{
+    if (!m_isServerHost || !bothRolesReady() || m_bIsOver || m_moveTimeoutSec <= 0)
+        return;
+
+    if (!m_moveTimerActive || m_moveTimerStepCount != m_ChessSteps.size() || m_moveTimerSideRed != m_bIsRed)
+        return;
+
+    const qint64 timeoutMs = static_cast<qint64>(m_moveTimeoutSec) * 1000;
+    const qint64 elapsedMs = m_moveTimerClock.isValid() ? m_moveTimerClock.elapsed() : timeoutMs;
+    if (elapsedMs < timeoutMs) {
+        if (m_moveTimer && !m_moveTimer->isActive()) {
+            m_moveTimer->start(static_cast<int>(qMax<qint64>(1, timeoutMs - elapsedMs)));
+        }
+        return;
+    }
+
+    m_moveTimerActive = false;
+    const bool redTimedOut = m_moveTimerSideRed;
+    m_lastGameResult = redTimedOut ? GameResult::BlackWin : GameResult::RedWin;
+    m_lastGameReason = GameOverReason::Timeout;
+    m_lastGameMessage = redTimedOut
+        ? QStringLiteral("本局结束，红方超时判负，黑方胜利.")
+        : QStringLiteral("本局结束，黑方超时判负，红方胜利.");
+
+    updateConnectionStatus(m_lastGameMessage);
+    stopNetworkRoundTimers();
+    sendGameOverPacket();
+    presentLastGameResult();
+}
+
+void NetworkGame::onGameDurationTimeout()
+{
+    if (!m_isServerHost || !bothRolesReady() || m_bIsOver)
+        return;
+
+    GameResult result = GameResult::Draw;
+    const GameOverReason reason = GameOverReason::GameDurationLimit;
+    QString message = QStringLiteral("本局结束，达到最长对局时间，判定和棋.");
+    applyDrawPieceCountTiebreak(result, reason, message);
+
+    m_lastGameResult = result;
+    m_lastGameReason = reason;
+    m_lastGameMessage = message;
+
+    updateConnectionStatus(m_lastGameMessage);
+    stopNetworkRoundTimers();
+    sendGameOverPacket();
+    presentLastGameResult();
 }

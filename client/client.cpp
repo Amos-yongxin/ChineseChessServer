@@ -7,6 +7,7 @@
 #pragma comment(lib, "ws2_32.lib")
 
 namespace {
+constexpr unsigned char kNewRoundPacketType = 0xFA;
 constexpr unsigned char kRolePacketType = 0xFB;
 constexpr unsigned char kGameOverPacketType = 0xFD;
 constexpr unsigned char kRoleStatusInvalid = 0xFF;
@@ -19,6 +20,8 @@ constexpr long kGameOverWaitMs = 300;
 enum class AckStatus {
     Success,
     Rejected,
+    NewRound,
+    GameOver,
     Disconnected,
     Invalid,
 };
@@ -26,6 +29,7 @@ enum class AckStatus {
 enum class OptionalPacketStatus {
     None,
     GameOver,
+    NewRound,
     Disconnected,
     Invalid,
 };
@@ -33,6 +37,7 @@ enum class OptionalPacketStatus {
 enum class OpponentPacketStatus {
     Sync,
     GameOver,
+    NewRound,
     Disconnected,
     Invalid,
 };
@@ -149,12 +154,35 @@ bool parseArguments(int argc, char* argv[], ClientConfig& config)
     return true;
 }
 
+bool printGameOver(unsigned char code, unsigned char reason);
+
 AckStatus receiveResult(SOCKET sock)
 {
     char ack = 0;
     if (!recvExact(sock, &ack, 1)) {
         std::cout << "server disconnected while waiting for ack\n";
         return AckStatus::Disconnected;
+    }
+
+    const unsigned char packetType = static_cast<unsigned char>(ack);
+    if (packetType == kNewRoundPacketType) {
+        char tail[2] = {0};
+        if (!recvExact(sock, tail, 2)) {
+            std::cout << "server disconnected while waiting for new-round packet\n";
+            return AckStatus::Disconnected;
+        }
+        std::cout << "new round started\n";
+        return AckStatus::NewRound;
+    }
+    if (packetType == kGameOverPacketType) {
+        char tail[2] = {0};
+        if (!recvExact(sock, tail, 2)) {
+            std::cout << "server disconnected while waiting for game-over packet\n";
+            return AckStatus::Disconnected;
+        }
+        return printGameOver(static_cast<unsigned char>(tail[0]), static_cast<unsigned char>(tail[1]))
+                   ? AckStatus::GameOver
+                   : AckStatus::Invalid;
     }
 
     const int result = static_cast<signed char>(ack);
@@ -258,7 +286,41 @@ const char* gameOverLabel(unsigned char code)
     }
 }
 
-bool printGameOver(unsigned char code)
+const char* gameOverReasonLabel(unsigned char reason)
+{
+    switch (reason) {
+    case 1:
+        return "checkmate";
+    case 2:
+        return "stalemate";
+    case 3:
+        return "perpetual_check";
+    case 4:
+        return "perpetual_chase";
+    case 5:
+        return "repetition";
+    case 6:
+        return "timeout";
+    case 7:
+        return "violation_limit";
+    case 8:
+        return "game_duration_limit";
+    case 9:
+        return "max_moves";
+    case 10:
+        return "insufficient_material";
+    case 11:
+        return "no_capture_limit";
+    case 12:
+        return "low_material_no_progress";
+    case 13:
+        return "disconnect";
+    default:
+        return "unknown";
+    }
+}
+
+bool printGameOver(unsigned char code, unsigned char reason)
 {
     if (code < 1 || code > 3) {
         std::cout << "unexpected game-over code: " << static_cast<int>(code) << "\n";
@@ -266,7 +328,9 @@ bool printGameOver(unsigned char code)
     }
 
     std::cout << "game over: " << gameOverLabel(code)
-              << " (" << static_cast<int>(code) << ")\n";
+              << " (" << static_cast<int>(code) << ")"
+              << ", reason: " << gameOverReasonLabel(reason)
+              << " (" << static_cast<int>(reason) << ")\n";
     return true;
 }
 
@@ -276,21 +340,32 @@ OptionalPacketStatus receiveOptionalGameOver(SOCKET sock)
         return OptionalPacketStatus::None;
     }
 
-    char buf[2] = {0};
-    if (!recvExact(sock, buf, 2)) {
-        std::cout << "server disconnected while waiting for game-over packet\n";
+    char first = 0;
+    const int peeked = recv(sock, &first, 1, MSG_PEEK);
+    if (peeked <= 0) {
+        std::cout << "server disconnected while peeking optional packet\n";
         return OptionalPacketStatus::Disconnected;
     }
 
-    if (static_cast<unsigned char>(buf[0]) != kGameOverPacketType) {
-        std::cout << "unexpected packet after move: ["
-                  << static_cast<int>(static_cast<unsigned char>(buf[0])) << ", "
-                  << static_cast<int>(static_cast<unsigned char>(buf[1])) << "]\n";
-        return OptionalPacketStatus::Invalid;
+    const unsigned char packetType = static_cast<unsigned char>(first);
+    if (packetType != kNewRoundPacketType && packetType != kGameOverPacketType) {
+        return OptionalPacketStatus::None;
+    }
+
+    char buf[3] = {0};
+    if (!recvExact(sock, buf, 3)) {
+        std::cout << "server disconnected while waiting for optional packet\n";
+        return OptionalPacketStatus::Disconnected;
+    }
+
+    if (packetType == kNewRoundPacketType) {
+        std::cout << "new round started\n";
+        return OptionalPacketStatus::NewRound;
     }
 
     const unsigned char code = static_cast<unsigned char>(buf[1]);
-    return printGameOver(code) ? OptionalPacketStatus::GameOver : OptionalPacketStatus::Invalid;
+    const unsigned char reason = static_cast<unsigned char>(buf[2]);
+    return printGameOver(code, reason) ? OptionalPacketStatus::GameOver : OptionalPacketStatus::Invalid;
 }
 
 OpponentPacketStatus receiveOpponentPacket(SOCKET sock, Move& move)
@@ -302,14 +377,25 @@ OpponentPacketStatus receiveOpponentPacket(SOCKET sock, Move& move)
     }
 
     const unsigned char packetType = static_cast<unsigned char>(first);
+    if (packetType == kNewRoundPacketType) {
+        char tail[2] = {0};
+        if (!recvExact(sock, tail, 2)) {
+            std::cout << "server disconnected while waiting for new-round packet\n";
+            return OpponentPacketStatus::Disconnected;
+        }
+
+        std::cout << "new round started\n";
+        return OpponentPacketStatus::NewRound;
+    }
+
     if (packetType == kGameOverPacketType) {
-        char code = 0;
-        if (!recvExact(sock, &code, 1)) {
+        char tail[2] = {0};
+        if (!recvExact(sock, tail, 2)) {
             std::cout << "server disconnected while waiting for game-over packet\n";
             return OpponentPacketStatus::Disconnected;
         }
 
-        return printGameOver(static_cast<unsigned char>(code))
+        return printGameOver(static_cast<unsigned char>(tail[0]), static_cast<unsigned char>(tail[1]))
                    ? OpponentPacketStatus::GameOver
                    : OpponentPacketStatus::Invalid;
     }
@@ -328,6 +414,10 @@ OpponentPacketStatus receiveOpponentPacket(SOCKET sock, Move& move)
     move.id = packetType;
     move.row = static_cast<unsigned char>(tail[0]);
     move.col = static_cast<unsigned char>(tail[1]);
+    if (move.row >= 10 || move.col >= 9) {
+        std::cout << "unexpected opponent coordinates: " << move.row << " " << move.col << "\n";
+        return OpponentPacketStatus::Invalid;
+    }
     std::cout << "sync: " << move.id << " " << move.row << " " << move.col << std::endl;
     return OpponentPacketStatus::Sync;
 }
@@ -462,8 +552,43 @@ int main(int argc, char* argv[])
     bool myTurn = config.isRed;
     int violations = 0;
     bool waitingNoticePrinted = false;
+    bool roundActive = true;
+    auto startNewRound = [&]() {
+        myTurn = config.isRed;
+        violations = 0;
+        waitingNoticePrinted = false;
+        roundActive = true;
+    };
+    auto finishRound = [&]() {
+        myTurn = false;
+        waitingNoticePrinted = false;
+        roundActive = false;
+    };
 
     while (true) {
+        if (!roundActive) {
+            if (!waitingNoticePrinted) {
+                std::cout << "round ended, waiting for server to start a new round...\n";
+                waitingNoticePrinted = true;
+            }
+
+            Move ignoredMove;
+            const OpponentPacketStatus packetStatus = receiveOpponentPacket(sock, ignoredMove);
+            if (packetStatus == OpponentPacketStatus::NewRound) {
+                startNewRound();
+                continue;
+            }
+            if (packetStatus == OpponentPacketStatus::GameOver) {
+                continue;
+            }
+            if (packetStatus == OpponentPacketStatus::Disconnected || packetStatus == OpponentPacketStatus::Invalid) {
+                break;
+            }
+
+            std::cout << "unexpected sync while round is inactive\n";
+            break;
+        }
+
         if (myTurn) {
             waitingNoticePrinted = false;
             std::cout << "your turn (" << config.roleName << ")\n";
@@ -479,13 +604,26 @@ int main(int argc, char* argv[])
             }
 
             const AckStatus ack = receiveResult(sock);
+            if (ack == AckStatus::NewRound) {
+                startNewRound();
+                continue;
+            }
+            if (ack == AckStatus::GameOver) {
+                finishRound();
+                continue;
+            }
             if (ack == AckStatus::Disconnected || ack == AckStatus::Invalid) {
                 break;
             }
 
             const OptionalPacketStatus gameOver = receiveOptionalGameOver(sock);
+            if (gameOver == OptionalPacketStatus::NewRound) {
+                startNewRound();
+                continue;
+            }
             if (gameOver == OptionalPacketStatus::GameOver) {
-                break;
+                finishRound();
+                continue;
             }
             if (gameOver == OptionalPacketStatus::Disconnected || gameOver == OptionalPacketStatus::Invalid) {
                 break;
@@ -509,16 +647,26 @@ int main(int argc, char* argv[])
 
         Move syncMove;
         const OpponentPacketStatus packetStatus = receiveOpponentPacket(sock, syncMove);
+        if (packetStatus == OpponentPacketStatus::NewRound) {
+            startNewRound();
+            continue;
+        }
         if (packetStatus == OpponentPacketStatus::GameOver) {
-            break;
+            finishRound();
+            continue;
         }
         if (packetStatus == OpponentPacketStatus::Disconnected || packetStatus == OpponentPacketStatus::Invalid) {
             break;
         }
 
         const OptionalPacketStatus gameOver = receiveOptionalGameOver(sock);
+        if (gameOver == OptionalPacketStatus::NewRound) {
+            startNewRound();
+            continue;
+        }
         if (gameOver == OptionalPacketStatus::GameOver) {
-            break;
+            finishRound();
+            continue;
         }
         if (gameOver == OptionalPacketStatus::Disconnected || gameOver == OptionalPacketStatus::Invalid) {
             break;

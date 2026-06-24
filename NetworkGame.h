@@ -7,6 +7,7 @@
 #define NETWORKGAME_H
 
 #include "ChessBoard.h"
+#include <QElapsedTimer>
 #include <QHash>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -37,9 +38,26 @@ public slots:
     void onBtnTryConnect();
     void handleServerEndpointChange();
 
+private slots:
+    void onMoveTimeout();
+    void onGameDurationTimeout();
+    void onNetworkRestartClicked();
+
 private:
     bool loadTestPreset(quint8 presetId);
     void sendGameOverPacket();
+    void sendNewRoundPacket();
+    void loadGameConfig();
+    void restartMoveTimer();
+    void ensureMoveTimerRunningForCurrentTurn();
+    void stopMoveTimer();
+    void startGameDurationTimer();
+    void stopGameDurationTimer();
+    void startNetworkRoundTimers();
+    void stopNetworkRoundTimers();
+    void resetNetworkRound(bool startTimers);
+    void clearServerClientsForNextGroup();
+    void updateGameLimitDisplay();
     void populateLocalIpChoices(const QStringList& candidates = QStringList(), const QString& preferredIp = QString());
     QString currentIpText() const;
     static Role roleFromCode(quint8 code);
@@ -57,7 +75,8 @@ private:
     void handleServerReadyRead(QTcpSocket* socket);
     void processClientBuffer();
     void processServerPacket(QTcpSocket* fromTcpSocket, const QByteArray& packet);
-    void handleRemoteGameOver(quint8 code);
+    void handleRemoteGameOver(quint8 code, quint8 reason);
+    void handleRemoteNewRound();
 
     bool m_isServerHost;
     Role m_localRole;
@@ -71,6 +90,15 @@ private:
     QTcpSocket* redTcpSocket;
     QTcpSocket* blackTcpSocket;
     QTcpSocket* m_tcpSocket;
+    QTimer* m_moveTimer;
+    QTimer* m_gameDurationTimer;
+    QElapsedTimer m_moveTimerClock;
+    bool m_moveTimerActive;
+    bool m_moveTimerSideRed;
+    int m_moveTimerStepCount;
+    int m_moveTimeoutSec;
+    int m_maxGameDurationSec;
+    int m_configPort;
 };
 
 #endif // NETWORKGAME_H

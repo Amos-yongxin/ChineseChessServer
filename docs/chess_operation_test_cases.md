@@ -53,7 +53,7 @@ python client/auto_test_client.py --host 127.0.0.1 --port 12345 --suite perpetua
 
 - 1 字节 ACK：`1` 成功，`-1` 失败
 - 3 字节对手同步：`[id][row][col]`
-- 2 字节终局通知：`[0xFD][result]`
+- 3 字节终局通知：`[0xFD][result][reason]`
 
 终局结果码：
 
@@ -63,11 +63,32 @@ python client/auto_test_client.py --host 127.0.0.1 --port 12345 --suite perpetua
 | `2` | 黑方胜 |
 | `3` | 和棋 |
 
+终局原因码：
+
+| 原因码 | 含义 |
+| --- | --- |
+| `0x01` | 将死 |
+| `0x02` | 困毙 |
+| `0x03` | 长将判负 |
+| `0x04` | 长捉判负 |
+| `0x05` | 重复局面触发裁定 |
+| `0x06` | 单步超时判负 |
+| `0x07` | 犯规累计判负 |
+| `0x08` | 达到最长对局时间触发裁定 |
+| `0x09` | 达到最大步数触发裁定 |
+| `0x0A` | 双方无进攻子力触发裁定 |
+| `0x0B` | 连续无吃子触发裁定 |
+| `0x0C` | 低子力残局无进展触发裁定 |
+| `0x0D` | 对局中断线判负 |
+
 补充说明：
 
+- 上述 `reason` 表示触发终局裁定的规则类别；最终胜负以 `result` 为准。原本会和棋的规则触发后，若红黑存活子数不同，服务端会改判子数更多方胜。
 - `horse_leg`、`elephant_eye`、`self_check`、`repetition_draw`、`perpetual_chase` 使用标准开局局面。
-- `perpetual_check`、`stalemate_or_no_legal_move` 依赖服务端内置的测试预设局面。
-- 这些测试预设仅供开发测试使用，不属于对外公开协议。
+- `perpetual_check`、`stalemate_or_no_legal_move`、`insufficient_material_draw`、`low_material_no_progress` 原本依赖服务端内置测试预设局面；当前正式网络协议已拒绝客户端测试预设命令，避免客户端修改局面，这类套件需要改为手工摆局或专用本地调试构建后再运行。
+- `max_half_moves` 需要运行前将 `Game/max_half_moves` 临时设为 `2`；`no_capture_limit` 需要将 `Game/no_capture_half_moves` 临时设为 `4`。
+- `low_material_no_progress` 需要将 `Game/low_material_no_progress_half_moves` 临时设为 `4`；`insufficient_material_draw` 需要启用 `Game/insufficient_material_draw=true`。
+- 测试预设仅供开发测试使用，不属于对外公开协议，正式服务端不会接受客户端加载预设。
 
 ## 4. 重复局面相关规则说明（对应当前实现）
 
@@ -89,6 +110,15 @@ python client/auto_test_client.py --host 127.0.0.1 --port 12345 --suite perpetua
 | 套件 | 类型 | 目标 |
 | --- | --- | --- |
 | `smoke` | 确定性 | 验证双连接、红黑顺序、合法 ACK、合法同步、基本回合切换 |
+| `security_compat` | 确定性 | 验证正式服务端拒绝测试命令、畸形字段、越权操控和规则作弊，且合法走子兼容旧客户端流程 |
+| `handshake_security` | 确定性 | 验证握手前走子、非法角色、重复声明和角色抢占均被拒绝，且合法客户端仍可正常入局 |
+| `quick_turn_timer` | 计时依赖 | 验证黑方抢先出子不计犯规，且不污染后续红黑双方单步计时 |
+| `invalid_then_timeout` | 计时依赖 | 验证红方犯规后不行动时，服务端继续计时并按超时判负 |
+| `max_half_moves` | 配置依赖 | 验证达到最大步数后，双方存活子数相同仍判和 |
+| `max_half_moves_piece_advantage_red` | 配置依赖 | 验证达到最大步数触发裁定时，红方存活子数更多则红方胜 |
+| `insufficient_material_draw` | 配置依赖 | 验证双方无进攻子力判和 |
+| `no_capture_limit` | 配置依赖 | 验证连续无吃子半步数达到上限后判和 |
+| `low_material_no_progress` | 配置依赖 | 验证低子力残局连续无吃子达到上限后判和 |
 | `horse_leg` | 确定性 | 验证别马腿 |
 | `elephant_eye` | 确定性 | 验证卡象眼 |
 | `guard_rules` | 确定性 | 验证回合错误、操作对方棋子、非法 id、同色吃子 |
@@ -105,6 +135,48 @@ python client/auto_test_client.py --host 127.0.0.1 --port 12345 --suite perpetua
 | `protocol_partial` | Exploratory | 探索 TCP 半包处理 |
 
 ## 6. 关键套件说明
+
+### 作弊与兼容性套件
+
+`security_compat` 在正常 red/black 握手完成后执行，重点验证服务端会拒绝客户端测试命令、越界字段、越权操控对方棋子和代表性棋规作弊；每类拒绝后都会继续发送合法走子，确认旧客户端的 `ACK=1` 与 3 字节同步流程没有被污染。
+
+| 步骤 | 发送方 | 请求 | 预期结果 |
+| --- | --- | --- | --- |
+| 1 | 红方 | `[0xFC,0x01,0x01]` | ACK=`-1`，不计普通违规，不同步 |
+| 2 | 红方 | `[0xFC,0xFF,0xFF]` | ACK=`-1`，不计普通违规，不同步 |
+| 3 | 红方 | `[13,4,4]` | ACK=`-1`，红违规 `1/3` |
+| 4 | 红方 | `[29,5,4]` | ACK=`1`，黑方收到同步 |
+| 5-7 | 黑方 | 越界 `id / row / col` | ACK=`-1`，不计普通违规，不同步 |
+| 8 | 黑方 | `[29,4,4]` | ACK=`-1`，黑违规 `1/3` |
+| 9 | 黑方 | `[13,4,4]` | ACK=`1`，红方收到同步 |
+| 10 | 红方 | `[24,5,0]` | ACK=`-1`，红违规 `2/3` |
+| 11 | 红方 | `[31,5,0]` | ACK=`1`，黑方收到同步 |
+
+`handshake_security` 不使用普通套件的自动握手流程，而是在同一个空局监听中创建多个短连接来验证握手阶段防作弊。运行前请确保没有其他客户端占用角色；运行结束后本组对局会结束，跑下一个套件前需要重新打开服务端监听。
+
+| 步骤 | 发送方 | 请求 | 预期结果 |
+| --- | --- | --- | --- |
+| 1 | 恶意连接 | `[29,5,4]` | 返回 `[0xFB,0xFF]` 并断开 |
+| 2 | 恶意连接 | `[0xFB,0x03]` | 返回 `[0xFB,0xFF]` 并断开 |
+| 3 | 恶意连接 | `[0xFB,0x01]` 后再次 `[0xFB,0x01]` | 返回 `[0xFB,0xFD]` 并断开 |
+| 4 | 合法 red + 抢占 red | 第二个 red 发送 `[0xFB,0x01]` | 抢占者返回 `[0xFB,0xFE]` 并断开，合法 red 保持等待 |
+| 5 | 合法 black | `[0xFB,0x02]` | 合法 red/black 分别收到 `[0xFB,0x01]`、`[0xFB,0x02]` |
+| 6 | 合法 red/black | `[29,5,4]`、`[13,4,4]` | 两步均 ACK=`1` 且对手收到同步 |
+| 7 | 已入局 red | 再次 `[0xFB,0x01]` | red 返回 `[0xFB,0xFD]` 并断开，black 收到断线终局 |
+
+### 计时依赖套件
+
+`quick_turn_timer` 用黑方开局抢先出子验证“ACK=`-1` 但不计犯规”，随后红黑双方分别等待约 3.5 秒再合法走子；建议 `Game/move_timeout_sec` 不小于 `5`。
+
+`invalid_then_timeout` 用红方一次真实非法走子验证犯规后仍由红方行动，随后红方不再走子，等待服务端发送 `black_win / timeout` 终局包；当前默认按 `Game/move_timeout_sec=8` 设计，若配置更大，请同步调大脚本等待时间。
+
+### 配置依赖终局裁定套件
+
+`max_half_moves` 用等子数局面验证达到最大半步数时仍保持和棋；`max_half_moves_piece_advantage_red` 先让红方吃黑马，再验证达到最大半步数时按存活子数改判红方胜。
+
+`no_capture_limit` 用标准开局连续走 4 个无吃子半步验证 `0x0B`；运行前请将 `Game/no_capture_half_moves` 临时设为 `4`，并确保 `Game/max_half_moves` 为 `0` 或大于 `4`。
+
+`low_material_no_progress` 会先加载 `low_material_knights` 预设：双方无车，且红黑各仅保留一枚马作为进攻子。运行前请将 `Game/low_material_no_progress_half_moves` 临时设为 `4`，并确保 `Game/no_capture_half_moves` 为 `0` 或大于 `4`。
 
 ### 6.1 `horse_leg`
 
@@ -154,13 +226,13 @@ python client/auto_test_client.py --host 127.0.0.1 --port 12345 --suite perpetua
 
 | 步骤 | 发送方 | 请求 | 预期结果 |
 | --- | --- | --- | --- |
-| 1 | 黑方 | `[13,4,4]` | ACK=`-1`，黑违规 `1/3` |
-| 2 | 黑方 | `[255,0,0]` | ACK=`-1`，黑违规 `2/3` |
-| 3 | 黑方 | `[0,4,0]` | ACK=`-1`，黑违规 `3/3`，终局=`red_win` |
+| 1 | 红方 | `[23,8,3]` | ACK=`-1`，红违规 `1/3` |
+| 2 | 红方 | `[23,8,3]` | ACK=`-1`，红违规 `2/3` |
+| 3 | 红方 | `[23,8,3]` | ACK=`-1`，红违规 `3/3`，终局=`black_win`，原因=`violation_limit` |
 
 ### 6.5 `repetition_draw`
 
-目标：验证普通重复局面判和。
+目标：验证普通重复局面触发终局裁定时，若双方存活子数相同则仍判和。
 
 | 步骤 | 发送方 | 请求 | 预期结果 |
 | --- | --- | --- | --- |
@@ -172,7 +244,7 @@ python client/auto_test_client.py --host 127.0.0.1 --port 12345 --suite perpetua
 
 当前实现口径说明：
 
-- 当前实现没有更细的重复分类豁免，凡是不落入单边长将或单边长捉的重复循环，都会按和棋处理。
+- 当前实现没有更细的重复分类豁免，凡是不落入单边长将或单边长捉的重复循环，都会进入终局裁定；双方存活子数相同才保持和棋。
 
 ### 6.6 `perpetual_chase`
 
@@ -242,6 +314,7 @@ python client/auto_test_client.py --host 127.0.0.1 --port 12345 --suite perpetua
 - `step`
 - `actor`
 - `payload`
+- `role_status`（仅握手安全套件使用）
 - `ack`
 - `sync`
 - `game_over`
@@ -256,7 +329,7 @@ python client/auto_test_client.py --host 127.0.0.1 --port 12345 --suite perpetua
 - 用两个 socket 连接分别模拟红方和黑方。
 - 自动发送走子请求，并校验发送方 ACK。
 - 自动接收对手同步消息，并校验同步内容是否与预期一致。
-- 自动接收终局通知，并校验红胜/黑胜/和棋结果。
+- 自动接收终局通知，并校验红胜/黑胜/和棋结果与原因。
 - 在本地维护一份棋子位置与存活状态镜像，用于校验吃子后的状态变化。
 - 对确定性套件输出 `PASS` / `FAIL`，对探索型套件默认输出 `OBSERVE`。
 
@@ -266,14 +339,14 @@ python client/auto_test_client.py --host 127.0.0.1 --port 12345 --suite perpetua
 - 不自动启动 GUI Server，需要先手动打开并开始监听。
 - 默认按“一个服务端会话只跑一个套件”设计。
 - ACK、同步包、终局包都按精确字节数处理。
-- 终局判断依赖服务端发出的 `[0xFD][result]`，脚本不是自行推导胜负。
+- 终局判断依赖服务端发出的 `[0xFD][result][reason]`，脚本不是自行推导胜负。
 
 ## 8.1 未覆盖 / 待观察
 
-以下情况当前未细分，默认按现实现口径执行，建议后续继续观察：
+以下情况当前未设置专门自动化套件，默认按现实现口径执行，建议后续继续观察：
 
 - 双方同时构成强制重复攻击的复杂局面。
-- 混合循环中既有将军又有追捉的情况。
+- 混合循环中既有将军又有追捉的更多棋例。
 - 更细致的专业长捉例外规则。
 
 推荐使用方式：
